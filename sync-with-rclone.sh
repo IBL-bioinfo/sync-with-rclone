@@ -38,6 +38,8 @@ fi
 # Config excludes are all listed up to MAX_LISTED_EXCLUDES, above it only the first SHORT_LISTED_EXCLUDES are
 readonly MAX_LISTED_EXCLUDES=5
 readonly SHORT_LISTED_EXCLUDES=3
+# Number of rclone error messages shown if the dry-run fails
+readonly MAX_LISTED_ERRORS=10
 
 readonly LOCAL_PATH="$(pwd -P)" # Local project path (current directory, symlinks resolved)
 
@@ -401,13 +403,17 @@ list_changing_files_by_dry_run() {
     for p in "${dry_run_cmd[@]}"; do
         [[ "$p" != "--progress" && "$p" != "--dry-run" ]] && filtered_params+=("$p")
     done
-    dry_run_cmd=("${filtered_params[@]}" "--dry-run")
+    # The list is read from rclone's log, so the log settings are fixed for the dry-run. The last flag wins and flags
+    # win over RCLONE_* variables, so options like -q or --use-json-log cannot hide pending changes.
+    dry_run_cmd=("${filtered_params[@]}" "--dry-run" "--quiet=false" "--verbose=0" "--log-level" "NOTICE"
+        "--log-file=" "--log-format" "date,time" "--use-json-log=false" "--syslog=false" "--progress=false")
     local line
     local after_notice path remainder action tail size
     local -a delete_items=()
     local -a copy_items=()
     local -a mtime_items=()
     local -a other_items=()
+    local -a error_lines=()
     local status_marker="__dry_run_exit_status__"
     local dry_run_status=1 # Stays 1 (failed) if the dry-run ends without reporting its status
 
@@ -425,7 +431,12 @@ list_changing_files_by_dry_run() {
             copy_items=()
             mtime_items=()
             other_items=()
+            error_lines=()
             echo "rclone reported an error and checks again (attempt ${BASH_REMATCH[1]}/${BASH_REMATCH[2]} failed). Starting a new list:"
+            continue
+        fi
+        if [[ "$line" == *" ERROR : "* || "$line" == *" CRITICAL: "* || "$line" == *" NOTICE: Failed to "* || "$line" == *" NOTICE: Fatal error: "* ]]; then
+            error_lines+=("$line")
             continue
         fi
         [[ "$line" != *" NOTICE: "* ]] && continue
@@ -458,7 +469,7 @@ list_changing_files_by_dry_run() {
             copy_items+=("$path${size:+ | $size}")
             echo "  $path${size:+ | $size}"
             ;;
-        "set directory modification time"|"set modification time")
+        "set directory modification time"|"set modification time"|"update modification time")
             mtime_items+=("$path${size:+ | $size}")
             ;;
         *)
@@ -516,6 +527,15 @@ list_changing_files_by_dry_run() {
         echo "Nothing will change."
     fi
 
+    if [[ $dry_run_status -ne 0 && ${#error_lines[@]} -gt 0 ]]; then
+        echo
+        echo "Errors reported by rclone:" >&2
+        printf '  %s\n' "${error_lines[@]:0:MAX_LISTED_ERRORS}" >&2
+        if [[ ${#error_lines[@]} -gt $MAX_LISTED_ERRORS ]]; then
+            echo "  ... and $((${#error_lines[@]} - MAX_LISTED_ERRORS)) more" >&2
+        fi
+    fi
+
     return $dry_run_status
 }
 
@@ -540,7 +560,7 @@ scan_and_record_git_commit() {
         if [[ ! -d "$subdir" ]]; then
             continue
         elif [[ -d "$subdir/.git" ]]; then
-            echo "Found git repository $subdir"
+            local repo_label="${subdir#"$LOCAL_PATH"/}" repo_note=""
             if commit_hash=$(git -C "$subdir" rev-parse HEAD); then
                 found_repos=0 # 0 indicates repos found (true)
 
@@ -563,8 +583,8 @@ scan_and_record_git_commit() {
                 else
                     # No remotes
                     remote_info="No remotes configured, only current status will be backed up."
-                    echo "Warning: No remotes configured for $subdir, only current status will be backed up."
-                    echo "Please use a dedicated remote (GitLab or GitHub etc.) to track changes!"
+                    repo_note=" (no remote configured!)"
+                    GIT_REPOS_WITHOUT_REMOTE=$((GIT_REPOS_WITHOUT_REMOTE + 1))
                 fi
 
                 git_status=$(git -C "$subdir" status --porcelain)
@@ -596,21 +616,17 @@ EOF
                 )
                 local current_entry_oneline=$(echo "$current_entry" | tr -d '[:space:]')
                 if [[ -n "$normalized_previous_records" ]] && echo "$normalized_previous_records" | grep -qF "$current_entry_oneline"; then
-                    echo "Repository state for $subdir is already recorded. Skipping update."
-                    echo "Current:"
-                    echo "$current_entry"
-                    echo "Previous:"
-                    echo "$normalized_previous_records"
+                    echo "  $repo_label: ${commit_hash:0:7}, already recorded$repo_note"
                 else
                     # Write new git repository information by appending
                     echo "$header" >>"$git_info_file"
                     echo "Date: $(date)" >>"$git_info_file"
                     echo -e "$current_entry" >>"$git_info_file"
 
-                    echo "Recorded commit hash for $subdir: $commit_hash"
+                    echo "  $repo_label: ${commit_hash:0:7}, recorded$repo_note"
                 fi
             else
-                echo "Warning: Failed to record commit hash for $subdir"
+                echo "  $repo_label: Warning: failed to record commit hash"
             fi
         else
             scan_and_record_git_commit "$subdir"
@@ -626,8 +642,12 @@ EOF
 
 if [[ "$RECORD_GIT_COMMIT" == true && "$SYNC_DIRECTION" == "push" ]]; then
     echo "Searching git repositories..."
+    GIT_REPOS_WITHOUT_REMOTE=0
     if scan_and_record_git_commit "$LOCAL_PATH"; then
-        echo "Git repositories found and recorded."
+        if [[ $GIT_REPOS_WITHOUT_REMOTE -gt 0 ]]; then
+            echo "Warning: Without a remote, only the current state of a repository is backed up, not its history."
+            echo "         Please use a dedicated remote (GitLab or GitHub etc.) to track changes!"
+        fi
     else
         echo "No git repositories found in '$LOCAL_PATH'"
     fi
@@ -642,19 +662,19 @@ if [[ $has_dry_run == true ]]; then
     echo "Dry-run mode enabled. The command will not be executed."
     echo "Potential changes identified by rclone dry-run:"
     echo
-    if ! list_changing_files_by_dry_run "${cmd[@]}"; then
+    list_changing_files_by_dry_run "${cmd[@]}" || {
         status=$?
         echo "Error: rclone dry-run failed. Aborting." >&2
-        exit "${status:-1}"
-    fi
+        exit "$status"
+    }
     exit 0
 else
     echo "Checking for changes (rclone dry-run)..."
-    if ! list_changing_files_by_dry_run "${cmd[@]}"; then
+    list_changing_files_by_dry_run "${cmd[@]}" || {
         status=$?
         echo "Error: rclone dry-run (pre-check) failed. Aborting before executing real command." >&2
-        exit "${status:-1}"
-    fi
+        exit "$status"
+    }
     if [[ "$DRY_RUN_HAS_CHANGES" != true ]]; then
         exit 0
     fi

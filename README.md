@@ -123,6 +123,14 @@ This release makes the output easier to read for projects with many filters or f
 4. NO MORE DUPLICATED FILE LIST
    - Long lists, and any output written to a file or pipe, showed each file twice
 
+5. COMPACT GIT OVERVIEW
+   - One line per git repository, the warning about missing remotes is shown once
+
+6. SAFER CHECK BEFORE THE TRANSFER
+   - Log options such as `-q` or `--use-json-log` no longer make the script report "Nothing will change" and skip pending files
+   - If the check fails, rclone's error messages are shown and the script exits with rclone's exit code instead of 0
+   - Modification time updates of files are listed under their own heading
+
 Version 4.1 (2026-03-19): Cleaner Dry-Run No-Change Output
 
 This release improves clarity when a dry-run finds no file-level changes:
