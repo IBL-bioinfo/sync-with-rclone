@@ -14,7 +14,7 @@
 #          this script will prompt user to sync them to a proper location. Syncing the small files in .git directories
 #          will be a heavy burden for cloud servers using WebDAV.
 # Author: Chao Du
-# Version: 4.1 (2026-03-19)
+# Version: 4.2 (2026-12-23)
 # Created: 2024-02-11
 # Repository: https://github.com/IBL-bioinfo/sync-with-rclone
 
@@ -35,6 +35,10 @@ if [[ "$PREV_OPERATION" == "sync" ]]; then
     echo "Warning: OPERATION=sync from config/environment is ignored. Use the --sync flag to enable sync mode." >&2
 fi
 
+# Config excludes are all listed up to MAX_LISTED_EXCLUDES, above it only the first SHORT_LISTED_EXCLUDES are
+readonly MAX_LISTED_EXCLUDES=5
+readonly SHORT_LISTED_EXCLUDES=3
+
 readonly LOCAL_PATH="$(pwd -P)" # Local project path (current directory, symlinks resolved)
 
 # Store script name as a relative path
@@ -47,7 +51,7 @@ usage() {
     cat <<EOF
 
 sync-with-rclone.sh
-Version: 4.1 (2026-03-19)
+Version: 4.2 (2026-12-23)
 Author: Chao Du
 Repository: https://github.com/IBL-bioinfo/sync-with-rclone
 
@@ -328,10 +332,37 @@ if [[ "$has_includes" == true ]]; then
     echo "- **" >>"$FILTER"
 fi
 
-# Print filter content for verbosity
-echo "======== Filter file content: ========"
-cat "$FILTER"
-echo "======================================="
+# Print a compact overview of the filters. Global excludes are only counted, long config excludes are
+# shortened, filters given on the command line are always shown in full.
+config_name="$(basename -- "$CONFIG_FILE")"
+echo "======== Filters: ========"
+if [[ "$SYNC_DIRECTION" == "pull" ]]; then
+    echo "Global excludes: ${#global_exclude[@]} patterns (global_exclude in $config_name, plus this script and its config)"
+else
+    echo "Global excludes: ${#global_exclude[@]} patterns (global_exclude in $config_name)"
+fi
+if [[ ${#filter_params[@]} -gt 0 ]]; then
+    echo "From command line:"
+    for ((i = 0; i < ${#filter_params[@]}; i += 2)); do
+        if [[ "${filter_params[i]}" == "include" ]]; then
+            echo "  + ${filter_params[i + 1]}"
+        else
+            echo "  - ${filter_params[i + 1]}"
+        fi
+    done
+fi
+if [[ ${#exclude[@]} -gt $MAX_LISTED_EXCLUDES ]]; then
+    echo "Config excludes: ${#exclude[@]} patterns (exclude in $config_name)"
+    printf '  - %s\n' "${exclude[@]:0:SHORT_LISTED_EXCLUDES}"
+    echo "  ... and $((${#exclude[@]} - SHORT_LISTED_EXCLUDES)) more"
+elif [[ ${#exclude[@]} -gt 0 ]]; then
+    echo "Config excludes:"
+    printf '  - %s\n' "${exclude[@]}"
+fi
+if [[ "$has_includes" == true ]]; then
+    echo "Everything not explicitly included is excluded."
+fi
+echo "=========================="
 
 # Add filter file to rclone parameters
 rclone_paras+=("--filter-from" "$FILTER")
@@ -339,6 +370,26 @@ rclone_paras+=("--filter-from" "$FILTER")
 # Set by list_changing_files_by_dry_run:
 # true if any file-level change is detected, false otherwise.
 DRY_RUN_HAS_CHANGES=false
+
+# Print "N file(s), SIZE" for items formatted as "path | size", with sizes as printed by rclone (e.g. 4.511Ki).
+# rclone rounds the size of each file, so the total is approximate for large lists.
+summarize_items() {
+    printf '%s\n' "$@" | LC_ALL=C awk '
+        {
+            size = $0
+            if (!sub(/^.* \| /, "", size)) size = 0
+            unit = index("KMGTPE", substr(size, length(size) - 1, 1))
+            if (size !~ /i$/) unit = 0
+            total += size * 1024 ^ unit
+        }
+        END {
+            split("B KiB MiB GiB TiB PiB EiB", units, " ")
+            u = 1
+            while (total >= 1024 && u < 7) { total /= 1024; u++ }
+            printf "%d %s, %s %s\n", NR, (NR == 1 ? "file" : "files"), \
+                (u == 1 ? sprintf("%d", total) : sprintf("%.2f", total)), units[u]
+        }'
+}
 
 list_changing_files_by_dry_run() {
     local dry_run_cmd=("$@")
@@ -350,12 +401,10 @@ list_changing_files_by_dry_run() {
     dry_run_cmd=("${filtered_params[@]}" "--dry-run")
     local line
     local after_notice path remainder action tail size
-    local rendered_line
     local -a delete_items=()
     local -a copy_items=()
     local -a mtime_items=()
     local -a other_items=()
-    local printed_count=0
     local dry_run_output
     local dry_run_status
 
@@ -363,8 +412,8 @@ list_changing_files_by_dry_run() {
     dry_run_output="$("${dry_run_cmd[@]}" 2>&1)"
     dry_run_status=$?
 
-    # Extract changed files from dry-run output (lines starting with "NOTICE: ")
-    # on the fly, printing each of them in an easy-to-read format.
+    # Extract changed files from dry-run output (lines starting with "NOTICE: "),
+    # grouped by action.
     while IFS= read -r line; do
         [[ "$line" != *" NOTICE: "* ]] && continue
         [[ "$line" != *": Skipped "* ]] && continue
@@ -383,38 +432,19 @@ list_changing_files_by_dry_run() {
 
         case "$action" in
         delete)
-            rendered_line="Delete file: $path"
-            [[ -n "$size" ]] && rendered_line+=" | $size"
             delete_items+=("$path${size:+ | $size}")
             ;;
         copy)
-            rendered_line="Copy file: $path"
-            [[ -n "$size" ]] && rendered_line+=" | $size"
             copy_items+=("$path${size:+ | $size}")
             ;;
         "set directory modification time"|"set modification time")
-            rendered_line="Modification time update: $path"
-            [[ -n "$size" ]] && rendered_line+=" | $size"
             mtime_items+=("$path${size:+ | $size}")
             ;;
         *)
-            rendered_line="${action^}: $path"
-            [[ -n "$size" ]] && rendered_line+=" | $size"
             other_items+=("${action^}: $path${size:+ | $size}")
             ;;
         esac
-
-        echo "$rendered_line"
-        ((printed_count++))
     done <<<"$dry_run_output"
-
-    # If stdout is a terminal, clear per-file lines and show a compact grouped summary.
-    if [[ $printed_count -gt 0 && -t 1 ]]; then
-        for ((i = 0; i < printed_count; i++)); do
-            tput cuu1
-            tput el
-        done
-    fi
 
     if [[ ${#delete_items[@]} -gt 0 ]]; then
         if [[ "$SYNC_DIRECTION" == "pull" ]]; then
@@ -447,6 +477,21 @@ list_changing_files_by_dry_run() {
         for item in "${other_items[@]}"; do
             echo "  $item"
         done
+    fi
+
+    # Totals go last, so they stay visible below a long file list.
+    if [[ $((${#delete_items[@]} + ${#copy_items[@]})) -gt 0 ]]; then
+        echo
+        if [[ ${#delete_items[@]} -gt 0 ]]; then
+            echo "Total to DELETE: $(summarize_items "${delete_items[@]}")"
+        fi
+        if [[ ${#copy_items[@]} -gt 0 ]]; then
+            if [[ "$SYNC_DIRECTION" == "pull" ]]; then
+                echo "Total to DOWNLOAD: $(summarize_items "${copy_items[@]}")"
+            else
+                echo "Total to UPLOAD: $(summarize_items "${copy_items[@]}")"
+            fi
+        fi
     fi
 
     # rclone dry-run summary can report checks only and no file-level changes.
