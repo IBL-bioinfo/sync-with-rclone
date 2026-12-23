@@ -247,7 +247,10 @@ FILTER="$(mktemp)" || { echo "Error: Failed to create temporary filter file"; ex
 cleanup_filter() {
     rm -f "$FILTER"
 }
-trap cleanup_filter EXIT INT TERM
+trap cleanup_filter EXIT
+# Exit explicitly, otherwise the script would continue after an interrupted step
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Extract --include and --exclude arguments from EXTRA_PARAMS
 # These will be added to the filter file in order
@@ -405,16 +408,26 @@ list_changing_files_by_dry_run() {
     local -a copy_items=()
     local -a mtime_items=()
     local -a other_items=()
-    local dry_run_output
-    local dry_run_status
+    local status_marker="__dry_run_exit_status__"
+    local dry_run_status=1 # Stays 1 (failed) if the dry-run ends without reporting its status
 
-    # Run the dry-run command once, capturing both its output and exit status.
-    dry_run_output="$("${dry_run_cmd[@]}" 2>&1)"
-    dry_run_status=$?
-
-    # Extract changed files from dry-run output (lines starting with "NOTICE: "),
-    # grouped by action.
+    # Extract changed files from dry-run output (lines starting with "NOTICE: ") while it is running.
+    # Files to copy are printed as soon as rclone reports them, all other changes are grouped below.
+    # The exit status of the dry-run is passed on as the last line of its output.
     while IFS= read -r line; do
+        if [[ "$line" == "$status_marker "* ]]; then
+            dry_run_status="${line#"$status_marker "}"
+            continue
+        fi
+        # After an error rclone may retry the whole dry-run and report every file again, so start over
+        if [[ "$line" =~ " ERROR : Attempt "([0-9]+)/([0-9]+)" failed" && ${BASH_REMATCH[1]} -lt ${BASH_REMATCH[2]} ]]; then
+            delete_items=()
+            copy_items=()
+            mtime_items=()
+            other_items=()
+            echo "rclone reported an error and checks again (attempt ${BASH_REMATCH[1]}/${BASH_REMATCH[2]} failed). Starting a new list:"
+            continue
+        fi
         [[ "$line" != *" NOTICE: "* ]] && continue
         [[ "$line" != *": Skipped "* ]] && continue
         [[ "$line" != *" as --dry-run is set"* ]] && continue
@@ -435,7 +448,15 @@ list_changing_files_by_dry_run() {
             delete_items+=("$path${size:+ | $size}")
             ;;
         copy)
+            if [[ ${#copy_items[@]} -eq 0 ]]; then
+                if [[ "$SYNC_DIRECTION" == "pull" ]]; then
+                    echo "Will DOWNLOAD from remote to local:"
+                else
+                    echo "Will UPLOAD from local to remote:"
+                fi
+            fi
             copy_items+=("$path${size:+ | $size}")
+            echo "  $path${size:+ | $size}"
             ;;
         "set directory modification time"|"set modification time")
             mtime_items+=("$path${size:+ | $size}")
@@ -444,28 +465,8 @@ list_changing_files_by_dry_run() {
             other_items+=("${action^}: $path${size:+ | $size}")
             ;;
         esac
-    done <<<"$dry_run_output"
+    done < <("${dry_run_cmd[@]}" 2>&1; printf '\n%s %d\n' "$status_marker" "$?")
 
-    if [[ ${#delete_items[@]} -gt 0 ]]; then
-        if [[ "$SYNC_DIRECTION" == "pull" ]]; then
-            echo "Will DELETE from local:"
-        else
-            echo "Will DELETE from remote:"
-        fi
-        for item in "${delete_items[@]}"; do
-            echo "  $item"
-        done
-    fi
-    if [[ ${#copy_items[@]} -gt 0 ]]; then
-        if [[ "$SYNC_DIRECTION" == "pull" ]]; then
-            echo "Will DOWNLOAD from remote to local:"
-        else
-            echo "Will UPLOAD from local to remote:"
-        fi
-        for item in "${copy_items[@]}"; do
-            echo "  $item"
-        done
-    fi
     if [[ ${#mtime_items[@]} -gt 0 ]]; then
         echo "Will update modification time:"
         for item in "${mtime_items[@]}"; do
@@ -475,6 +476,16 @@ list_changing_files_by_dry_run() {
     if [[ ${#other_items[@]} -gt 0 ]]; then
         echo "Other changes to be done:"
         for item in "${other_items[@]}"; do
+            echo "  $item"
+        done
+    fi
+    if [[ ${#delete_items[@]} -gt 0 ]]; then
+        if [[ "$SYNC_DIRECTION" == "pull" ]]; then
+            echo "Will DELETE from local:"
+        else
+            echo "Will DELETE from remote:"
+        fi
+        for item in "${delete_items[@]}"; do
             echo "  $item"
         done
     fi
@@ -638,6 +649,7 @@ if [[ $has_dry_run == true ]]; then
     fi
     exit 0
 else
+    echo "Checking for changes (rclone dry-run)..."
     if ! list_changing_files_by_dry_run "${cmd[@]}"; then
         status=$?
         echo "Error: rclone dry-run (pre-check) failed. Aborting before executing real command." >&2

@@ -115,7 +115,12 @@ This release makes the output easier to read for projects with many filters or f
    - Number of files and total size to upload/download, and to delete with --sync
    - All files are still listed
 
-3. NO MORE DUPLICATED FILE LIST
+3. LIVE FILE LIST
+   - Files to upload/download are listed while rclone is still checking, instead of only after it finished
+   - Modification time updates, other changes and deletions are listed below them once the check is done
+   - Ctrl-C stops the script immediately
+
+4. NO MORE DUPLICATED FILE LIST
    - Long lists, and any output written to a file or pipe, showed each file twice
 
 Version 4.1 (2026-03-19): Cleaner Dry-Run No-Change Output
