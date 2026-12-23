@@ -125,6 +125,7 @@ This release makes the output easier to read for projects with many filters or f
 
 5. COMPACT GIT OVERVIEW
    - One line per git repository, the warning about missing remotes is shown once
+   - Repositories with more than one remote are no longer recorded again on every push
 
 6. SAFER CHECK BEFORE THE TRANSFER
    - Log options such as `-q` or `--use-json-log` no longer make the script report "Nothing will change" and skip pending files
