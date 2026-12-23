@@ -2,7 +2,7 @@
 
 One command copy/sync between local and remote directories using rclone. Made for simplicity and efficiency by excluding unnecessary files.
 
-**Version:** 4.1 (2026-03-19)
+**Version:** 4.2 (2026-12-23)
 **Repository:** https://github.com/IBL-bioinfo/sync-with-rclone
 
 ## Quick Start
@@ -100,7 +100,37 @@ A  file-added.txt
  D file-deleted.txt
 ```
 
-## RECENT UPDATES (3.0 to 4.1)
+## RECENT UPDATES (3.0 to 4.2)
+
+Version 4.2 (2026-12-23): Shorter Output
+
+This release makes the output easier to read for projects with many filters or files:
+
+1. COMPACT FILTER OVERVIEW
+   - Global excludes are shown as a count only
+   - Config excludes are listed in full up to 5, above that only the first 3 and the number of remaining patterns
+   - Filters given on the command line are always shown in full
+
+2. TOTALS BELOW THE FILE LIST
+   - Number of files and total size to upload/download, and to delete with --sync
+   - All files are still listed
+
+3. LIVE FILE LIST
+   - Files to upload/download are listed while rclone is still checking, instead of only after it finished
+   - Modification time updates, other changes and deletions are listed below them once the check is done
+   - Ctrl-C stops the script immediately
+
+4. NO MORE DUPLICATED FILE LIST
+   - Long lists, and any output written to a file or pipe, showed each file twice
+
+5. COMPACT GIT OVERVIEW
+   - One line per git repository, the warning about missing remotes is shown once
+   - Repositories with more than one remote are no longer recorded again on every push
+
+6. SAFER CHECK BEFORE THE TRANSFER
+   - Log options such as `-q` or `--use-json-log` no longer make the script report "Nothing will change" and skip pending files
+   - If the check fails, rclone's error messages are shown and the script exits with rclone's exit code instead of 0
+   - Modification time updates of files are listed under their own heading
 
 Version 4.1 (2026-03-19): Cleaner Dry-Run No-Change Output
 

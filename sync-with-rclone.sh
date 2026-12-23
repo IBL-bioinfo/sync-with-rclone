@@ -14,7 +14,7 @@
 #          this script will prompt user to sync them to a proper location. Syncing the small files in .git directories
 #          will be a heavy burden for cloud servers using WebDAV.
 # Author: Chao Du
-# Version: 4.1 (2026-03-19)
+# Version: 4.2 (2026-12-23)
 # Created: 2024-02-11
 # Repository: https://github.com/IBL-bioinfo/sync-with-rclone
 
@@ -35,6 +35,12 @@ if [[ "$PREV_OPERATION" == "sync" ]]; then
     echo "Warning: OPERATION=sync from config/environment is ignored. Use the --sync flag to enable sync mode." >&2
 fi
 
+# Config excludes are all listed up to MAX_LISTED_EXCLUDES, above it only the first SHORT_LISTED_EXCLUDES are
+readonly MAX_LISTED_EXCLUDES=5
+readonly SHORT_LISTED_EXCLUDES=3
+# Number of rclone error messages shown if the dry-run fails
+readonly MAX_LISTED_ERRORS=10
+
 readonly LOCAL_PATH="$(pwd -P)" # Local project path (current directory, symlinks resolved)
 
 # Store script name as a relative path
@@ -47,7 +53,7 @@ usage() {
     cat <<EOF
 
 sync-with-rclone.sh
-Version: 4.1 (2026-03-19)
+Version: 4.2 (2026-12-23)
 Author: Chao Du
 Repository: https://github.com/IBL-bioinfo/sync-with-rclone
 
@@ -243,7 +249,10 @@ FILTER="$(mktemp)" || { echo "Error: Failed to create temporary filter file"; ex
 cleanup_filter() {
     rm -f "$FILTER"
 }
-trap cleanup_filter EXIT INT TERM
+trap cleanup_filter EXIT
+# Exit explicitly, otherwise the script would continue after an interrupted step
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Extract --include and --exclude arguments from EXTRA_PARAMS
 # These will be added to the filter file in order
@@ -328,10 +337,37 @@ if [[ "$has_includes" == true ]]; then
     echo "- **" >>"$FILTER"
 fi
 
-# Print filter content for verbosity
-echo "======== Filter file content: ========"
-cat "$FILTER"
-echo "======================================="
+# Print a compact overview of the filters. Global excludes are only counted, long config excludes are
+# shortened, filters given on the command line are always shown in full.
+config_name="$(basename -- "$CONFIG_FILE")"
+echo "======== Filters: ========"
+if [[ "$SYNC_DIRECTION" == "pull" ]]; then
+    echo "Global excludes: ${#global_exclude[@]} patterns (global_exclude in $config_name, plus this script and its config)"
+else
+    echo "Global excludes: ${#global_exclude[@]} patterns (global_exclude in $config_name)"
+fi
+if [[ ${#filter_params[@]} -gt 0 ]]; then
+    echo "From command line:"
+    for ((i = 0; i < ${#filter_params[@]}; i += 2)); do
+        if [[ "${filter_params[i]}" == "include" ]]; then
+            echo "  + ${filter_params[i + 1]}"
+        else
+            echo "  - ${filter_params[i + 1]}"
+        fi
+    done
+fi
+if [[ ${#exclude[@]} -gt $MAX_LISTED_EXCLUDES ]]; then
+    echo "Config excludes: ${#exclude[@]} patterns (exclude in $config_name)"
+    printf '  - %s\n' "${exclude[@]:0:SHORT_LISTED_EXCLUDES}"
+    echo "  ... and $((${#exclude[@]} - SHORT_LISTED_EXCLUDES)) more"
+elif [[ ${#exclude[@]} -gt 0 ]]; then
+    echo "Config excludes:"
+    printf '  - %s\n' "${exclude[@]}"
+fi
+if [[ "$has_includes" == true ]]; then
+    echo "Everything not explicitly included is excluded."
+fi
+echo "=========================="
 
 # Add filter file to rclone parameters
 rclone_paras+=("--filter-from" "$FILTER")
@@ -340,6 +376,26 @@ rclone_paras+=("--filter-from" "$FILTER")
 # true if any file-level change is detected, false otherwise.
 DRY_RUN_HAS_CHANGES=false
 
+# Print "N file(s), SIZE" for items formatted as "path | size", with sizes as printed by rclone (e.g. 4.511Ki).
+# rclone rounds the size of each file, so the total is approximate for large lists.
+summarize_items() {
+    printf '%s\n' "$@" | LC_ALL=C awk '
+        {
+            size = $0
+            if (!sub(/^.* \| /, "", size)) size = 0
+            unit = index("KMGTPE", substr(size, length(size) - 1, 1))
+            if (size !~ /i$/) unit = 0
+            total += size * 1024 ^ unit
+        }
+        END {
+            split("B KiB MiB GiB TiB PiB EiB", units, " ")
+            u = 1
+            while (total >= 1024 && u < 7) { total /= 1024; u++ }
+            printf "%d %s, %s %s\n", NR, (NR == 1 ? "file" : "files"), \
+                (u == 1 ? sprintf("%d", total) : sprintf("%.2f", total)), units[u]
+        }'
+}
+
 list_changing_files_by_dry_run() {
     local dry_run_cmd=("$@")
     local -a filtered_params=()
@@ -347,25 +403,42 @@ list_changing_files_by_dry_run() {
     for p in "${dry_run_cmd[@]}"; do
         [[ "$p" != "--progress" && "$p" != "--dry-run" ]] && filtered_params+=("$p")
     done
-    dry_run_cmd=("${filtered_params[@]}" "--dry-run")
+    # The list is read from rclone's log, so the log settings are fixed for the dry-run. The last flag wins and flags
+    # win over RCLONE_* variables, so options like -q or --use-json-log cannot hide pending changes.
+    dry_run_cmd=("${filtered_params[@]}" "--dry-run" "--quiet=false" "--verbose=0" "--log-level" "NOTICE"
+        "--log-file=" "--log-format" "date,time" "--use-json-log=false" "--syslog=false" "--progress=false")
     local line
     local after_notice path remainder action tail size
-    local rendered_line
     local -a delete_items=()
     local -a copy_items=()
     local -a mtime_items=()
     local -a other_items=()
-    local printed_count=0
-    local dry_run_output
-    local dry_run_status
+    local -a error_lines=()
+    local status_marker="__dry_run_exit_status__"
+    local dry_run_status=1 # Stays 1 (failed) if the dry-run ends without reporting its status
 
-    # Run the dry-run command once, capturing both its output and exit status.
-    dry_run_output="$("${dry_run_cmd[@]}" 2>&1)"
-    dry_run_status=$?
-
-    # Extract changed files from dry-run output (lines starting with "NOTICE: ")
-    # on the fly, printing each of them in an easy-to-read format.
+    # Extract changed files from dry-run output (lines starting with "NOTICE: ") while it is running.
+    # Files to copy are printed as soon as rclone reports them, all other changes are grouped below.
+    # The exit status of the dry-run is passed on as the last line of its output.
     while IFS= read -r line; do
+        if [[ "$line" == "$status_marker "* ]]; then
+            dry_run_status="${line#"$status_marker "}"
+            continue
+        fi
+        # After an error rclone may retry the whole dry-run and report every file again, so start over
+        if [[ "$line" =~ " ERROR : Attempt "([0-9]+)/([0-9]+)" failed" && ${BASH_REMATCH[1]} -lt ${BASH_REMATCH[2]} ]]; then
+            delete_items=()
+            copy_items=()
+            mtime_items=()
+            other_items=()
+            error_lines=()
+            echo "rclone reported an error and checks again (attempt ${BASH_REMATCH[1]}/${BASH_REMATCH[2]} failed). Starting a new list:"
+            continue
+        fi
+        if [[ "$line" == *" ERROR : "* || "$line" == *" CRITICAL: "* || "$line" == *" NOTICE: Failed to "* || "$line" == *" NOTICE: Fatal error: "* ]]; then
+            error_lines+=("$line")
+            continue
+        fi
         [[ "$line" != *" NOTICE: "* ]] && continue
         [[ "$line" != *": Skipped "* ]] && continue
         [[ "$line" != *" as --dry-run is set"* ]] && continue
@@ -383,59 +456,28 @@ list_changing_files_by_dry_run() {
 
         case "$action" in
         delete)
-            rendered_line="Delete file: $path"
-            [[ -n "$size" ]] && rendered_line+=" | $size"
             delete_items+=("$path${size:+ | $size}")
             ;;
         copy)
-            rendered_line="Copy file: $path"
-            [[ -n "$size" ]] && rendered_line+=" | $size"
+            if [[ ${#copy_items[@]} -eq 0 ]]; then
+                if [[ "$SYNC_DIRECTION" == "pull" ]]; then
+                    echo "Will DOWNLOAD from remote to local:"
+                else
+                    echo "Will UPLOAD from local to remote:"
+                fi
+            fi
             copy_items+=("$path${size:+ | $size}")
+            echo "  $path${size:+ | $size}"
             ;;
-        "set directory modification time"|"set modification time")
-            rendered_line="Modification time update: $path"
-            [[ -n "$size" ]] && rendered_line+=" | $size"
+        "set directory modification time"|"set modification time"|"update modification time")
             mtime_items+=("$path${size:+ | $size}")
             ;;
         *)
-            rendered_line="${action^}: $path"
-            [[ -n "$size" ]] && rendered_line+=" | $size"
             other_items+=("${action^}: $path${size:+ | $size}")
             ;;
         esac
+    done < <("${dry_run_cmd[@]}" 2>&1; printf '\n%s %d\n' "$status_marker" "$?")
 
-        echo "$rendered_line"
-        ((printed_count++))
-    done <<<"$dry_run_output"
-
-    # If stdout is a terminal, clear per-file lines and show a compact grouped summary.
-    if [[ $printed_count -gt 0 && -t 1 ]]; then
-        for ((i = 0; i < printed_count; i++)); do
-            tput cuu1
-            tput el
-        done
-    fi
-
-    if [[ ${#delete_items[@]} -gt 0 ]]; then
-        if [[ "$SYNC_DIRECTION" == "pull" ]]; then
-            echo "Will DELETE from local:"
-        else
-            echo "Will DELETE from remote:"
-        fi
-        for item in "${delete_items[@]}"; do
-            echo "  $item"
-        done
-    fi
-    if [[ ${#copy_items[@]} -gt 0 ]]; then
-        if [[ "$SYNC_DIRECTION" == "pull" ]]; then
-            echo "Will DOWNLOAD from remote to local:"
-        else
-            echo "Will UPLOAD from local to remote:"
-        fi
-        for item in "${copy_items[@]}"; do
-            echo "  $item"
-        done
-    fi
     if [[ ${#mtime_items[@]} -gt 0 ]]; then
         echo "Will update modification time:"
         for item in "${mtime_items[@]}"; do
@@ -448,6 +490,31 @@ list_changing_files_by_dry_run() {
             echo "  $item"
         done
     fi
+    if [[ ${#delete_items[@]} -gt 0 ]]; then
+        if [[ "$SYNC_DIRECTION" == "pull" ]]; then
+            echo "Will DELETE from local:"
+        else
+            echo "Will DELETE from remote:"
+        fi
+        for item in "${delete_items[@]}"; do
+            echo "  $item"
+        done
+    fi
+
+    # Totals go last, so they stay visible below a long file list.
+    if [[ $((${#delete_items[@]} + ${#copy_items[@]})) -gt 0 ]]; then
+        echo
+        if [[ ${#delete_items[@]} -gt 0 ]]; then
+            echo "Total to DELETE: $(summarize_items "${delete_items[@]}")"
+        fi
+        if [[ ${#copy_items[@]} -gt 0 ]]; then
+            if [[ "$SYNC_DIRECTION" == "pull" ]]; then
+                echo "Total to DOWNLOAD: $(summarize_items "${copy_items[@]}")"
+            else
+                echo "Total to UPLOAD: $(summarize_items "${copy_items[@]}")"
+            fi
+        fi
+    fi
 
     # rclone dry-run summary can report checks only and no file-level changes.
     # In that case, surface a clear message instead of printing nothing.
@@ -458,6 +525,15 @@ list_changing_files_by_dry_run() {
     fi
     if [[ $dry_run_status -eq 0 && $total_changes -eq 0 ]]; then
         echo "Nothing will change."
+    fi
+
+    if [[ $dry_run_status -ne 0 && ${#error_lines[@]} -gt 0 ]]; then
+        echo
+        echo "Errors reported by rclone:" >&2
+        printf '  %s\n' "${error_lines[@]:0:MAX_LISTED_ERRORS}" >&2
+        if [[ ${#error_lines[@]} -gt $MAX_LISTED_ERRORS ]]; then
+            echo "  ... and $((${#error_lines[@]} - MAX_LISTED_ERRORS)) more" >&2
+        fi
     fi
 
     return $dry_run_status
@@ -484,7 +560,7 @@ scan_and_record_git_commit() {
         if [[ ! -d "$subdir" ]]; then
             continue
         elif [[ -d "$subdir/.git" ]]; then
-            echo "Found git repository $subdir"
+            local repo_label="${subdir#"$LOCAL_PATH"/}" repo_note=""
             if commit_hash=$(git -C "$subdir" rev-parse HEAD); then
                 found_repos=0 # 0 indicates repos found (true)
 
@@ -497,7 +573,7 @@ scan_and_record_git_commit() {
                             remote_url=$(git -C "$subdir" config --get "remote.${remote_name}.url" 2>/dev/null)
                             if [[ -n "$remote_url" ]]; then
                                 if [[ -n "$remote_info" ]]; then
-                                    remote_info="${remote_info}$'\n'${remote_name}: ${remote_url}"
+                                    remote_info+=$'\n'"${remote_name}: ${remote_url}"
                                 else
                                     remote_info="${remote_name}: ${remote_url}"
                                 fi
@@ -507,8 +583,8 @@ scan_and_record_git_commit() {
                 else
                     # No remotes
                     remote_info="No remotes configured, only current status will be backed up."
-                    echo "Warning: No remotes configured for $subdir, only current status will be backed up."
-                    echo "Please use a dedicated remote (GitLab or GitHub etc.) to track changes!"
+                    repo_note=" (no remote configured!)"
+                    GIT_REPOS_WITHOUT_REMOTE=$((GIT_REPOS_WITHOUT_REMOTE + 1))
                 fi
 
                 git_status=$(git -C "$subdir" status --porcelain)
@@ -540,21 +616,17 @@ EOF
                 )
                 local current_entry_oneline=$(echo "$current_entry" | tr -d '[:space:]')
                 if [[ -n "$normalized_previous_records" ]] && echo "$normalized_previous_records" | grep -qF "$current_entry_oneline"; then
-                    echo "Repository state for $subdir is already recorded. Skipping update."
-                    echo "Current:"
-                    echo "$current_entry"
-                    echo "Previous:"
-                    echo "$normalized_previous_records"
+                    echo "  $repo_label: ${commit_hash:0:7}, already recorded$repo_note"
                 else
                     # Write new git repository information by appending
                     echo "$header" >>"$git_info_file"
                     echo "Date: $(date)" >>"$git_info_file"
                     echo -e "$current_entry" >>"$git_info_file"
 
-                    echo "Recorded commit hash for $subdir: $commit_hash"
+                    echo "  $repo_label: ${commit_hash:0:7}, recorded$repo_note"
                 fi
             else
-                echo "Warning: Failed to record commit hash for $subdir"
+                echo "  $repo_label: Warning: failed to record commit hash"
             fi
         else
             scan_and_record_git_commit "$subdir"
@@ -570,8 +642,12 @@ EOF
 
 if [[ "$RECORD_GIT_COMMIT" == true && "$SYNC_DIRECTION" == "push" ]]; then
     echo "Searching git repositories..."
+    GIT_REPOS_WITHOUT_REMOTE=0
     if scan_and_record_git_commit "$LOCAL_PATH"; then
-        echo "Git repositories found and recorded."
+        if [[ $GIT_REPOS_WITHOUT_REMOTE -gt 0 ]]; then
+            echo "Warning: Without a remote, only the current state of a repository is backed up, not its history."
+            echo "         Please use a dedicated remote (GitLab or GitHub etc.) to track changes!"
+        fi
     else
         echo "No git repositories found in '$LOCAL_PATH'"
     fi
@@ -586,18 +662,19 @@ if [[ $has_dry_run == true ]]; then
     echo "Dry-run mode enabled. The command will not be executed."
     echo "Potential changes identified by rclone dry-run:"
     echo
-    if ! list_changing_files_by_dry_run "${cmd[@]}"; then
+    list_changing_files_by_dry_run "${cmd[@]}" || {
         status=$?
         echo "Error: rclone dry-run failed. Aborting." >&2
-        exit "${status:-1}"
-    fi
+        exit "$status"
+    }
     exit 0
 else
-    if ! list_changing_files_by_dry_run "${cmd[@]}"; then
+    echo "Checking for changes (rclone dry-run)..."
+    list_changing_files_by_dry_run "${cmd[@]}" || {
         status=$?
         echo "Error: rclone dry-run (pre-check) failed. Aborting before executing real command." >&2
-        exit "${status:-1}"
-    fi
+        exit "$status"
+    }
     if [[ "$DRY_RUN_HAS_CHANGES" != true ]]; then
         exit 0
     fi
